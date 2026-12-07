@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Photacy Secure Recovery</title>
+    <style>
+        :root { --bg: #1e1e2e; --surface: #313244; --text: #cdd6f4; --accent: #89b4fa; --red: #f38ba8; }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, system-ui, sans-serif; }
+        body { background: var(--bg); color: var(--text); display: flex; justify-content: center; align-items: center; min-height: 100vh; padding: 20px; }
+        .card { background: var(--surface); padding: 30px; border-radius: 12px; width: 100%; max-width: 400px; text-align: center; }
+        h1 { font-size: 1.5rem; margin-bottom: 8px; color: var(--accent); }
+        p { font-size: 0.9rem; opacity: 0.8; margin-bottom: 20px; }
+        input { width: 100%; padding: 12px; margin-bottom: 12px; background: var(--bg); border: 1px solid #45475a; border-radius: 8px; color: var(--text); font-size: 1rem; outline: none; }
+        input:focus { border-color: var(--accent); }
+        button { width: 100%; padding: 14px; background: var(--accent); color: var(--bg); border: none; border-radius: 8px; font-weight: bold; font-size: 1rem; cursor: pointer; margin-top: 8px; }
+        button:active { opacity: 0.8; }
+        .key-display { background: var(--bg); padding: 15px; border-radius: 8px; margin-top: 20px; word-break: break-all; font-family: monospace; font-size: 1.1rem; border: 1px dashed var(--accent); display: none; }
+        .warning { color: var(--red); font-size: 0.8rem; margin-top: 10px; display: none; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>🔒 Photacy Recovery</h1>
+        <p id="status-text">Enter your master password to generate your next one-time unlock key.</p>
+        
+        <input type="password" id="password" placeholder="Master Password" autocomplete="off">
+        <input type="text" id="otp" placeholder="Email OTP Code (Test: 123456)" style="display:none;">
+        
+        <button id="action-btn">Initialize Vault</button>
+        
+        <div class="key-display" id="key-output"></div>
+        <div class="warning" id="warning-msg"></div>
+    </div>
+
+<script>
+// --- CRYPTOGRAPHIC CORE (Matches Photacy's future SHA-256 implementation) ---
+async function sha256(message) {
+    const msgBuffer = new TextEncoder().encode(message);
+    const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer);
+    return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Generate a deterministic chain: H(key_n) = key_{n-1}
+async function generateChain(seed, count) {
+    let current = seed;
+    const chain = [];
+    for (let i = 0; i < count; i++) {
+        current = await sha256(current + i); // Simple chain derivation
+        chain.push(current);
+    }
+    return chain; // chain[0] is the LAST key used, chain[count-1] is the FIRST
+}
+
+// --- UI LOGIC ---
+const els = {
+    pass: document.getElementById('password'),
+    otp: document.getElementById('otp'),
+    btn: document.getElementById('action-btn'),
+    output: document.getElementById('key-output'),
+    status: document.getElementById('status-text'),
+    warn: document.getElementById('warning-msg')
+};
+
+const STORAGE_KEY = 'photacy_vault';
+
+function getVault() {
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY)); } catch { return null; }
+}
+
+function updateUI() {
+    const vault = getVault();
+    if (!vault) {
+        els.btn.textContent = "Initialize Vault";
+        els.status.textContent = "First time? Create your master password to set up offline recovery.";
+        els.otp.style.display = 'none';
+    } else {
+        els.btn.textContent = "Generate Next Key";
+        els.status.textContent = `Vault active. Keys remaining: ~${vault.remaining}`;
+        els.otp.style.display = 'block';
+    }
+    els.output.style.display = 'none';
+    els.warn.style.display = 'none';
+}
+
+els.btn.addEventListener('click', async () => {
+    const pass = els.pass.value.trim();
+    if (!pass) return showWarning("Password required.");
+
+    const vault = getVault();
+
+    // INITIALIZATION FLOW
+    if (!vault) {
+        const chain = await generateChain(pass, 100);
+        const newVault = {
+            createdAt: Date.now(),
+            remaining: 99,
+            currentHash: chain[0], // Store the END of the chain (last verification point)
+            seedHint: await sha256(pass) // Never store plaintext password
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(newVault));
+        showKey("VAULT INITIALIZED.\n\nWrite down your MASTER PASSWORD safely.\nThis is the only way to recover your OS.", true);
+        updateUI();
+        return;
+    }
+
+    // KEY GENERATION FLOW
+    const otp = els.otp.value.trim();
+    if (otp !== "123456") return showWarning("Invalid OTP. (Use 123456 for testing)");
+
+    // Verify password matches vault
+    const passHash = await sha256(pass);
+    if (passHash !== vault.seedHint) return showWarning("Incorrect master password.");
+
+    // Regenerate chain to find the NEXT valid key
+    // In production, we'd store the index. For safety, we re-derive.
+    const chain = await generateChain(pass, 100);
+    
+    // Find which key hashes to our stored currentHash
+    let foundIndex = -1;
+    for (let i = 0; i < chain.length; i++) {
+        if (chain[i] === vault.currentHash) {
+            foundIndex = i;
+            break;
+        }
+    }
+
+    if (foundIndex <= 0) return showWarning("No more keys available. Reset vault.");
+
+    // The NEXT key is the one BEFORE in the chain (since H(next) = current)
+    const nextKey = chain[foundIndex - 1];
+    
+    // Update vault state
+    vault.currentHash = nextKey; // Now THIS becomes the verification point
+    vault.remaining--;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(vault));
+
+    showKey(`ONE-TIME UNLOCK KEY:\n\n${nextKey.toUpperCase().match(/.{1,4}/g).join('-')}\n\n⚠️ This key expires after ONE use.`);
+    els.pass.value = '';
+    els.otp.value = '';
+    updateUI();
+});
+
+function showKey(text, isInit = false) {
+    els.output.textContent = text;
+    els.output.style.display = 'block';
+    els.output.style.borderColor = isInit ? '#a6e3a1' : 'var(--accent)';
+}
+
+function showWarning(msg) {
+    els.warn.textContent = msg;
+    els.warn.style.display = 'block';
+}
+
+updateUI();
+</script>
+</body>
+</html>
